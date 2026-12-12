@@ -46,10 +46,37 @@ class HrefExtractionTests(unittest.TestCase):
                 self.assertIn("out.txt", error)
                 self.assertNotIn("Input file", error)
 
+                original = '<a href="https://a">source</a>'
+                Path("hrefs.txt").write_text(original)
+                Path("alias.html").hardlink_to("hrefs.txt")
+                for source in ("hrefs.txt", "alias.html"):
+                    code, error = run(source)
+                    self.assertEqual(code, 1)
+                    self.assertIn("different files", error)
+                    self.assertEqual(Path("hrefs.txt").read_text(), original)
+
+                Path("bad.html").write_text("&#" + "9" * 5000 + ";")
+                code, error = run("bad.html")
+                self.assertEqual(code, 1)
+                self.assertIn("Cannot parse HTML", error)
+                self.assertNotIn("Traceback", error)
+                self.assertEqual(Path("hrefs.txt").read_text(), original)
+
 
 class OfficeDependencyAndPackagingTests(unittest.TestCase):
     def setUp(self):
         self.runner = CliRunner()
+
+    def test_missing_dependency_prevents_all_conversions(self):
+        with (
+            mock.patch.object(pdf_converter.sys, "platform", "win32"),
+            mock.patch.object(pdf_converter, "_load_com_dependencies"),
+            mock.patch.dict(sys.modules, {"docx2pdf": None}),
+            mock.patch.object(pdf_converter, "convert_and_move") as convert,
+        ):
+            with self.assertRaises(pdf_converter.UnsupportedPlatformError):
+                pdf_converter.process_files(["a.doc", "b.DOCX"], "PPT", "DOC")
+            convert.assert_not_called()
 
     def test_pyproject_platform_markers_and_readme(self):
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")

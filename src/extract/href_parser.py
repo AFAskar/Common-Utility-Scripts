@@ -1,5 +1,6 @@
 import argparse
 import sys
+from pathlib import Path
 from bs4 import BeautifulSoup
 
 DEFAULT_OUTPUT_FILE = 'hrefs.txt'
@@ -27,6 +28,11 @@ def extract_to_file(html_file, output, prefix):
         hrefs = extract_hrefs(html_file, prefix)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Input file '{html_file}' not found.") from exc
+    except ValueError as exc:
+        raise ValueError(f"Cannot parse HTML in '{html_file}'.") from exc
+    destination = Path(output)
+    if destination.exists() and destination.samefile(html_file):
+        raise ValueError("Input and output must be different files.")
     save_hrefs_to_file(hrefs, output)
     print(f"Successfully extracted {len(hrefs)} hrefs to {output}")
     print(f"Filtered for hrefs starting with: {prefix}")
@@ -44,7 +50,7 @@ def main():
 
     try:
         extract_to_file(args.input_file, args.output, args.prefix)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, ValueError) as exc:
         sys.exit(f"Error: {exc}")
 
 

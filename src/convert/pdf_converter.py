@@ -123,6 +123,13 @@ def move_file(original_path, new_directory):
 
 def process_files(file_list, ppt_dir, doc_dir):
     ensure_pdf_conversion_supported()
+    file_list = list(file_list)
+    extensions = {os.path.splitext(path)[1].lower() for path in file_list}
+    # No conversions or moves until all required packages are available.
+    if extensions & {".doc", ".ppt", ".pptx"}:
+        _load_com_dependencies()
+    if ".docx" in extensions:
+        _load_docx_converter()
     with ThreadPoolExecutor(max_workers=1) as executor:
         futures = []
         for file_path in file_list:

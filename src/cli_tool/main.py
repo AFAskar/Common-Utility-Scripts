@@ -194,7 +194,7 @@ def parse_href(
 
     try:
         href_parser.extract_to_file(html_file, output_path, prefix)
-    except (OSError, UnicodeError) as exc:
+    except (OSError, ValueError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
