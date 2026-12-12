@@ -105,7 +105,7 @@ def convert_pdfs(
 
     try:
         pdf_converter.convert_directory(directory, ppt_dir, doc_dir)
-    except pdf_converter.UnsupportedPlatformError as e:
+    except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(code=1)
     print("Done converting files to PDF.")

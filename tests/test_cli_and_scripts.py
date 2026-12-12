@@ -78,6 +78,30 @@ class OfficeDependencyAndPackagingTests(unittest.TestCase):
                 pdf_converter.process_files(["a.doc", "b.DOCX"], "PPT", "DOC")
             convert.assert_not_called()
 
+    def test_docx_only_preflight_requires_win32com(self):
+        with (
+            mock.patch.object(pdf_converter.sys, "platform", "win32"),
+            mock.patch.dict(sys.modules, {"win32com.client": None, "docx2pdf": mock.Mock()}),
+            mock.patch.object(pdf_converter, "convert_and_move") as convert,
+        ):
+            with self.assertRaisesRegex(pdf_converter.UnsupportedPlatformError, "pywin32"):
+                pdf_converter.process_files(["a.docx"], "PPT", "DOC")
+            convert.assert_not_called()
+
+    def test_conversion_failure_does_not_move_or_report_success(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pdf_converter, "ensure_pdf_conversion_supported"),
+            mock.patch.object(pdf_converter, "_load_docx_converter"),
+            mock.patch.object(pdf_converter, "convert_docx_to_pdf", return_value=False),
+            mock.patch.object(pdf_converter, "move_file") as move,
+        ):
+            (Path(tmp) / "test.docx").touch()
+            result = self.runner.invoke(cli_main.app, ["convert-pdfs", tmp])
+            self.assertEqual(result.exit_code, 1)
+            self.assertNotIn("Done converting", result.output)
+            move.assert_not_called()
+
     def test_pyproject_platform_markers_and_readme(self):
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyproject = tomllib.loads(pyproject_text)

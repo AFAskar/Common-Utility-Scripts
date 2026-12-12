@@ -2,7 +2,6 @@ import argparse
 import os
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -33,10 +32,11 @@ def _load_com_dependencies():
 def _load_docx_converter():
     ensure_pdf_conversion_supported()
     try:
+        import win32com.client  # noqa: F401 - docx2pdf otherwise defers this import
         from docx2pdf import convert as docx_convert
     except ImportError as exc:
         raise UnsupportedPlatformError(
-            "DOCX-to-PDF conversion requires 'docx2pdf' on Windows."
+            "DOCX-to-PDF conversion requires 'docx2pdf' and 'pywin32' on Windows."
         ) from exc
     return docx_convert
 
@@ -130,40 +130,22 @@ def process_files(file_list, ppt_dir, doc_dir):
         _load_com_dependencies()
     if ".docx" in extensions:
         _load_docx_converter()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        futures = []
-        for file_path in file_list:
-            file_name, file_extension = os.path.splitext(file_path)
-            pdf_path = file_name + ".pdf"
-
-            if file_extension.lower() in [".ppt", ".pptx"]:
-                futures.append(
-                    executor.submit(
-                        convert_and_move, file_path, pdf_path, ppt_dir, "ppt"
-                    )
-                )
-            elif file_extension.lower() in [".doc", ".docx"]:
-                futures.append(
-                    executor.submit(
-                        convert_and_move, file_path, pdf_path, doc_dir, "doc"
-                    )
-                )
-
-        for future in as_completed(futures):
-            future.result()  # Handle exceptions if needed
+    # Keep Office on the same COM-initialized thread as its imports.
+    for file_path in file_list:
+        stem, extension = os.path.splitext(file_path)
+        extension = extension.lower()
+        if extension in {".ppt", ".pptx", ".doc", ".docx"}:
+            is_slide = extension in {".ppt", ".pptx"}
+            dest = ppt_dir if is_slide else doc_dir
+            if not convert_and_move(file_path, stem + ".pdf", dest, extension):
+                raise RuntimeError(f"Conversion or move failed for {file_path}")
 
 
-def convert_and_move(file_path, pdf_path, new_directory, file_type):
-    if file_type == "ppt":
-        if convert_ppt_to_pdf(file_path, pdf_path):
-            move_file(file_path, new_directory)
-    elif file_type == "doc":
-        if file_path.lower().endswith(".doc"):
-            if convert_doc_to_pdf(file_path, pdf_path):
-                move_file(file_path, new_directory)
-        elif file_path.lower().endswith(".docx"):
-            if convert_docx_to_pdf(file_path, pdf_path):
-                move_file(file_path, new_directory)
+def convert_and_move(file_path, pdf_path, new_directory, extension):
+    convert = {".doc": convert_doc_to_pdf, ".docx": convert_docx_to_pdf}.get(
+        extension, convert_ppt_to_pdf
+    )
+    return convert(file_path, pdf_path) and move_file(file_path, new_directory)
 
 
 def convert_directory(directory, ppt_dir=None, doc_dir=None):
@@ -178,7 +160,7 @@ def main():
     args = parser.parse_args()
     try:
         convert_directory(args.directory)
-    except UnsupportedPlatformError as e:
+    except RuntimeError as e:
         sys.exit(f"Error: {e}")
 
 
