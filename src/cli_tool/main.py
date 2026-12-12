@@ -1,6 +1,6 @@
 import typer
 from concatenate import Concatenate_all_Markdown, Concatenate_all_mkv
-from convert import pdf_converter, wav_to_flac
+from convert import wav_to_flac
 from deleter import emptyfolder_deleter, macosx_folder_deleter
 from duplicate import duplicate_deleter, extenstion_sorter, prefix_matcher
 from extract import pdf_link_extractor, href_parser
@@ -16,16 +16,20 @@ def sort_by_extension(
     extension: str = typer.Argument(
         ..., help="File extension to search for (e.g., txt, jpg, .txt, .jpg)"
     ),
-    source: Path = typer.Option(
-        os.getcwd(),
+    source: Path | None = typer.Option(
+        None,
         help="Source directory to search for files (default: current working directory)",
     ),
-    destination: Path = typer.Option(
-        os.path.join(os.getcwd(), "Sorted-Files"),
+    destination: Path | None = typer.Option(
+        None,
         help="Destination directory to move files to (default: ./Sorted-Files)",
     ),
 ):
     """Move files with a specific extension to a destination directory."""
+    if source is None:
+        source = Path.cwd()
+    if destination is None:
+        destination = Path.cwd() / "Sorted-Files"
     if not extension.startswith("."):
         extension = "." + extension
 
@@ -89,27 +93,21 @@ def convert_pdfs(
     directory: Path = typer.Argument(
         ..., help="Directory containing PPT/DOC files to convert."
     ),
-    doc_dir: Path = typer.Option(
+    doc_dir: Path | None = typer.Option(
         None, help="Directory to move DOC files after conversion."
     ),
-    ppt_dir: Path = typer.Option(
+    ppt_dir: Path | None = typer.Option(
         None, help="Directory to move PPT files after conversion."
     ),
 ):
     """Convert PPT and DOC files to PDF in the specified directory."""
-    current_directory = directory
-    if not ppt_dir:
-        ppt_dir = os.path.join(current_directory, "PPT")
-    if not doc_dir:
-        doc_dir = os.path.join(current_directory, "DOC")
-    file_list = []
+    from convert import pdf_converter
 
-    for root, dirs, files in os.walk(current_directory):
-        for file in files:
-            file_path = os.path.join(root, file)
-            file_list.append(file_path)
-
-    pdf_converter.process_files(file_list, ppt_dir, doc_dir)
+    try:
+        pdf_converter.convert_directory(directory, ppt_dir, doc_dir)
+    except pdf_converter.UnsupportedPlatformError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1)
     print("Done converting files to PDF.")
 
 
@@ -164,38 +162,41 @@ def delete_duplicate_files(
 @app.command()
 def extract_pdf_links(
     pdf_path: Path = typer.Argument(..., help="Input PDF file path"),
-    output_path: Path = typer.Argument(None, help="Optional Output text file path"),
+    output_path: Path | None = typer.Argument(
+        None, help="Optional Output text file path"
+    ),
 ):
     links = pdf_link_extractor.extract_links_from_pdf(pdf_path)
     if output_path:
         with open(output_path, "w") as f:
             for link in links:
                 f.write(link + "\n")
+        print(f"Successfully extracted {len(links)} links to {output_path}")
     else:
         for link in links:
             print(link)
-    print(f"Successfully extracted {len(links)} links to {output_path}")
+        print(f"Successfully extracted {len(links)} links")
 
 
 @app.command()
 def parse_href(
     html_file: Path = typer.Argument(..., help="Input HTML file path"),
-    output_path: Path = typer.Argument(None, help="Optional Output text file path"),
+    output_path: Path = typer.Argument(
+        Path(href_parser.DEFAULT_OUTPUT_FILE),
+        help=f"Output text file path (default: {href_parser.DEFAULT_OUTPUT_FILE})",
+    ),
     prefix: str = typer.Option(
-        "https://", help="URL prefix to filter hrefs (default: https://)"
+        href_parser.DEFAULT_PREFIX,
+        help=f"URL prefix to filter hrefs (default: {href_parser.DEFAULT_PREFIX})",
     ),
 ):
     """Extract href links from an HTML file."""
 
     try:
-        hrefs = href_parser.extract_hrefs(html_file, prefix)
-        href_parser.save_hrefs_to_file(hrefs, output_path)
-        print(f"Successfully extracted {len(hrefs)} hrefs to {output_path}")
-        print(f"Filtered for hrefs starting with: {prefix}")
-    except FileNotFoundError:
-        print(f"Error: Input file '{html_file}' not found.")
-    except Exception as e:
-        print(f"Error: {e}")
+        href_parser.extract_to_file(html_file, output_path, prefix)
+    except (OSError, UnicodeError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 if __name__ == "__main__":

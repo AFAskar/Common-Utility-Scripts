@@ -2,17 +2,17 @@
 name = "common-utility-scripts"
 version = "0.1.4"
 description = "File conversion and management utility scripts"
-readme = "README.md"
+readme = "Readme.md"
 requires-python = ">=3.13"
 dependencies = [
-    "comtypes>=1.4.12",
-    "docx2pdf>=0.1.8",
+    "comtypes>=1.4.12; sys_platform == 'win32'",
+    "docx2pdf>=0.1.8; sys_platform == 'win32'",
     "beautifulsoup4>=4.12.2",
     "PyMuPDF>=1.22.5",
     "typer>=0.21.0",
     "rich>=13.0.0",
     "ffmpeg-python>=0.2.0",
-    "pywin32>=311",
+    "pywin32>=311; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -22,3 +22,6 @@ common-utility-scripts = "cli_tool.main:app"
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
