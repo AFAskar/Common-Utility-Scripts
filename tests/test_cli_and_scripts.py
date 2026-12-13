@@ -1,3 +1,5 @@
+import errno
+import os
 import subprocess
 import sys
 import tempfile
@@ -171,6 +173,196 @@ class OfficeDependencyAndPackagingTests(unittest.TestCase):
                 pdf_converter.convert_ppt_to_pdf("a.ppt", "a.pdf")
             with self.assertRaises(pdf_converter.UnsupportedPlatformError):
                 pdf_converter.convert_docx_to_pdf("a.docx", "a.pdf")
+
+
+class PdfConverterCollisionProtectionTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = CliRunner()
+
+    @staticmethod
+    def _fake_convert(src, pdf_path):
+        Path(pdf_path).write_text(f"pdf-from:{Path(src).read_text()}", encoding="utf-8")
+        return True
+
+    def test_preflight_blocks_recursive_and_case_insensitive_archive_collisions(self):
+        cases = [
+            ("duplicate_docx", ("a/report.docx", "b/report.docx")),
+            ("case_insensitive_pptx", ("a/Deck.PPTX", "b/deck.pptx")),
+        ]
+        for label, pair in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(pdf_converter, "ensure_pdf_conversion_supported"),
+                mock.patch.object(pdf_converter, "_load_com_dependencies"),
+                mock.patch.object(pdf_converter, "_load_docx_converter"),
+                mock.patch.object(pdf_converter, "convert_and_move") as convert,
+            ):
+                root = Path(tmp)
+                (root / "ok.docx").write_text("ok", encoding="utf-8")
+                for idx, rel in enumerate(pair):
+                    path = root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(f"v{idx}", encoding="utf-8")
+
+                result = self.runner.invoke(cli_main.app, ["convert-pdfs", str(root)])
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("collision", result.output.lower())
+                self.assertNotIn("Done converting", result.output)
+                convert.assert_not_called()
+                self.assertEqual((root / "ok.docx").read_text(encoding="utf-8"), "ok")
+                for idx, rel in enumerate(pair):
+                    self.assertEqual((root / rel).read_text(encoding="utf-8"), f"v{idx}")
+                self.assertFalse((root / "DOC").exists())
+                self.assertFalse((root / "PPT").exists())
+
+    def test_preflight_blocks_same_stem_and_existing_targets_before_work(self):
+        cases = [
+            ("same_stem_doc_docx", {"report.doc": "d1", "report.docx": "d2"}),
+            ("same_stem_case_ppt_pptx", {"Slide.PPT": "p1", "slide.pptx": "p2"}),
+            ("existing_pdf", {"report.docx": "new", "report.pdf": "keep-pdf"}),
+            ("existing_pdf_case_insensitive", {"report.docx": "new", "REPORT.PDF": "keep-pdf"}),
+            ("existing_archive_exact", {"sub/report.docx": "new", "DOC/report.docx": "keep-doc"}),
+            ("existing_archive_case", {"sub/report.docx": "new", "DOC/REPORT.DOCX": "keep-doc"}),
+            ("archive_dir_is_file", {"report.docx": "new", "DOC": "not-a-dir"}),
+        ]
+        for label, files in cases:
+            with (
+                self.subTest(case=label),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(pdf_converter, "ensure_pdf_conversion_supported"),
+                mock.patch.object(pdf_converter, "_load_com_dependencies"),
+                mock.patch.object(pdf_converter, "_load_docx_converter"),
+                mock.patch.object(pdf_converter, "convert_and_move") as convert,
+            ):
+                root = Path(tmp)
+                (root / "other.docx").write_text("untouched", encoding="utf-8")
+                for rel, content in files.items():
+                    path = root / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content, encoding="utf-8")
+
+                with self.assertRaisesRegex(RuntimeError, "collision|not a directory|already exists"):
+                    pdf_converter.convert_directory(root)
+
+                convert.assert_not_called()
+                self.assertEqual((root / "other.docx").read_text(encoding="utf-8"), "untouched")
+                for rel, content in files.items():
+                    self.assertEqual((root / rel).read_text(encoding="utf-8"), content)
+
+    def test_rerun_excludes_default_and_custom_archive_directories(self):
+        for custom in (False, True):
+            with (
+                self.subTest(custom=custom),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(pdf_converter, "ensure_pdf_conversion_supported"),
+                mock.patch.object(pdf_converter, "_load_com_dependencies"),
+                mock.patch.object(pdf_converter, "_load_docx_converter"),
+                mock.patch.object(
+                    pdf_converter, "convert_docx_to_pdf", side_effect=self._fake_convert
+                ) as doc_conv,
+                mock.patch.object(
+                    pdf_converter, "convert_ppt_to_pdf", side_effect=self._fake_convert
+                ) as ppt_conv,
+            ):
+                root = Path(tmp)
+                ppt_dir = root / "custom_ppt" if custom else root / "PPT"
+                doc_dir = root / "custom_doc" if custom else root / "DOC"
+                kwargs = {"ppt_dir": ppt_dir, "doc_dir": doc_dir} if custom else {}
+
+                (root / "a.docx").write_text("orig-doc", encoding="utf-8")
+                (root / "s.pptx").write_text("orig-ppt", encoding="utf-8")
+                pdf_converter.convert_directory(root, **kwargs)
+                self.assertEqual((root / "a.pdf").read_text(encoding="utf-8"), "pdf-from:orig-doc")
+                self.assertEqual((root / "s.pdf").read_text(encoding="utf-8"), "pdf-from:orig-ppt")
+                self.assertEqual((doc_dir / "a.docx").read_text(encoding="utf-8"), "orig-doc")
+                self.assertEqual((ppt_dir / "s.pptx").read_text(encoding="utf-8"), "orig-ppt")
+
+                # Re-run with no new files ignores archived originals.
+                doc_conv.reset_mock()
+                ppt_conv.reset_mock()
+                pdf_converter.convert_directory(root, **kwargs)
+                doc_conv.assert_not_called()
+                ppt_conv.assert_not_called()
+
+                # Re-run with a new non-colliding file converts only the new file.
+                (root / "sub").mkdir()
+                (root / "sub" / "b.docx").write_text("second-doc", encoding="utf-8")
+                pdf_converter.convert_directory(root, **kwargs)
+                self.assertEqual(doc_conv.call_count, 1)
+                self.assertEqual((doc_dir / "b.docx").read_text(encoding="utf-8"), "second-doc")
+                self.assertEqual((doc_dir / "a.docx").read_text(encoding="utf-8"), "orig-doc")
+
+                # Re-run with a new file matching an archived basename fails before conversion.
+                doc_conv.reset_mock()
+                (root / "sub" / "a.docx").write_text("newer-dup", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "Archive destination already exists"):
+                    pdf_converter.convert_directory(root, **kwargs)
+                doc_conv.assert_not_called()
+                self.assertEqual((doc_dir / "a.docx").read_text(encoding="utf-8"), "orig-doc")
+                self.assertEqual((root / "sub" / "a.docx").read_text(encoding="utf-8"), "newer-dup")
+                self.assertFalse((root / "sub" / "a.pdf").exists())
+
+    def test_move_file_refuses_overwrites_and_supports_safe_cross_device_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest_dir = root / "DOC"
+            dest_dir.mkdir()
+            (dest_dir / "Report.docx").write_text("existing", encoding="utf-8")
+
+            src_exact = root / "Report.docx"
+            src_exact.write_text("incoming-exact", encoding="utf-8")
+            self.assertFalse(pdf_converter.move_file(src_exact, dest_dir))
+            self.assertEqual((dest_dir / "Report.docx").read_text(encoding="utf-8"), "existing")
+            self.assertEqual(src_exact.read_text(encoding="utf-8"), "incoming-exact")
+
+            src_case = root / "report.docx"
+            src_case.write_text("incoming-case", encoding="utf-8")
+            self.assertFalse(pdf_converter.move_file(src_case, dest_dir))
+            self.assertEqual((dest_dir / "Report.docx").read_text(encoding="utf-8"), "existing")
+            self.assertEqual(src_case.read_text(encoding="utf-8"), "incoming-case")
+
+            if os.name != "nt":
+                src_xdev = root / "moved.docx"
+                src_xdev.write_text("xdev-data", encoding="utf-8")
+                with mock.patch.object(
+                    pdf_converter.os, "link", side_effect=OSError(errno.EXDEV, "cross-device")
+                ):
+                    self.assertTrue(pdf_converter.move_file(src_xdev, dest_dir))
+                self.assertFalse(src_xdev.exists())
+                self.assertEqual((dest_dir / "moved.docx").read_text(encoding="utf-8"), "xdev-data")
+
+                # Even if a destination appears after the pre-check, os.link and open('xb') refuse overwrite.
+                src_race = root / "race.docx"
+                src_race.write_text("race-new", encoding="utf-8")
+                (dest_dir / "race.docx").write_text("race-old", encoding="utf-8")
+                with mock.patch.object(pdf_converter, "_find_existing_path", return_value=None):
+                    self.assertFalse(pdf_converter.move_file(src_race, dest_dir))
+                    with mock.patch.object(
+                        pdf_converter.os, "link", side_effect=OSError(errno.EXDEV, "cross-device")
+                    ):
+                        self.assertFalse(pdf_converter.move_file(src_race, dest_dir))
+                self.assertEqual((dest_dir / "race.docx").read_text(encoding="utf-8"), "race-old")
+                self.assertEqual(src_race.read_text(encoding="utf-8"), "race-new")
+
+    def test_standalone_main_exits_with_collision_error(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(pdf_converter, "ensure_pdf_conversion_supported"),
+            mock.patch.object(pdf_converter, "_load_docx_converter"),
+            mock.patch.object(pdf_converter, "convert_and_move") as convert,
+            mock.patch.object(sys, "argv", ["pdf_converter.py", tmp]),
+        ):
+            root = Path(tmp)
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            (root / "a" / "dup.docx").write_text("1", encoding="utf-8")
+            (root / "b" / "dup.docx").write_text("2", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                pdf_converter.main()
+            self.assertIn("Error:", str(ctx.exception))
+            self.assertIn("collision", str(ctx.exception).lower())
+            convert.assert_not_called()
 
 
 class OverlappingCommandConsistencyTests(unittest.TestCase):

@@ -1,7 +1,10 @@
 import argparse
+import errno
 import os
 import shutil
 import sys
+
+SUPPORTED_EXTENSIONS = {".ppt", ".pptx", ".doc", ".docx"}
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -108,37 +111,198 @@ def convert_doc_to_pdf(doc_path, pdf_path):
             pythoncom.CoUninitialize()  # Uninitialize COM library in this thread
 
 
+def _path_key(path):
+    return os.path.normpath(os.path.abspath(path)).casefold()
+
+
+def _dir_entries(directory, cache=None):
+    key = os.path.normpath(os.path.abspath(directory))
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        entries = {name.casefold(): name for name in sorted(os.listdir(key))}
+    except OSError:
+        entries = {}
+    if cache is not None:
+        cache[key] = entries
+    return entries
+
+
+def _find_existing_path(path, cache=None):
+    abs_path = os.path.normpath(os.path.abspath(path))
+    if os.path.lexists(abs_path):
+        return abs_path
+    parent, name = os.path.split(abs_path)
+    if not name or not parent or parent == abs_path:
+        return None
+    if os.path.isdir(parent):
+        lookup_dir = parent
+    else:
+        lookup_dir = _find_existing_path(parent, cache)
+        if not lookup_dir or not os.path.isdir(lookup_dir):
+            return None
+    existing_name = _dir_entries(lookup_dir, cache).get(name.casefold())
+    if existing_name is not None:
+        return os.path.join(lookup_dir, existing_name)
+    return None
+
+
+def _move_without_overwrite(src, dst):
+    if os.name == "nt":
+        try:
+            os.rename(src, dst)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+    else:
+        link_kwargs = (
+            {"follow_symlinks": False}
+            if os.link in os.supports_follow_symlinks
+            else {}
+        )
+        try:
+            os.link(src, dst, **link_kwargs)
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EXDEV,
+                errno.EPERM,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            }:
+                raise
+        else:
+            try:
+                os.unlink(src)
+            except BaseException:
+                os.unlink(dst)
+                raise
+            return
+
+    created = False
+    try:
+        with open(src, "rb") as src_file, open(dst, "xb") as dst_file:
+            created = True
+            shutil.copyfileobj(src_file, dst_file)
+        shutil.copystat(src, dst)
+        os.unlink(src)
+    except BaseException:
+        if created and os.path.lexists(dst):
+            os.unlink(dst)
+        raise
+
+
 def move_file(original_path, new_directory):
     try:
-        if not os.path.exists(new_directory):
-            os.makedirs(new_directory)
-        shutil.move(
-            original_path, os.path.join(new_directory, os.path.basename(original_path))
-        )
+        if not os.path.lexists(original_path):
+            raise FileNotFoundError(original_path)
+        blocking_dir = _existing_non_dir_ancestor(new_directory)
+        if blocking_dir is not None:
+            raise FileExistsError(
+                f"Destination directory path is not a directory: {blocking_dir}"
+            )
+        dest_path = os.path.join(new_directory, os.path.basename(original_path))
+        existing_dest = _find_existing_path(dest_path)
+        if existing_dest is not None:
+            raise FileExistsError(f"Destination already exists: {existing_dest}")
+        os.makedirs(new_directory, exist_ok=True)
+        _move_without_overwrite(original_path, dest_path)
         return True
     except Exception as e:
         print(f"Failed to move file {original_path} to {new_directory}: {e}")
         return False
 
 
+def _build_plan(file_list, ppt_dir, doc_dir):
+    plan = []
+    for file_path in file_list:
+        stem, ext = os.path.splitext(file_path)
+        extension = ext.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            continue
+        dest_dir = ppt_dir if extension in {".ppt", ".pptx"} else doc_dir
+        pdf_path = stem + ".pdf"
+        dest_path = os.path.join(dest_dir, os.path.basename(file_path))
+        plan.append((file_path, pdf_path, dest_dir, dest_path, extension))
+    return plan
+
+
+def _existing_non_dir_ancestor(path, cache=None):
+    cur = os.path.normpath(os.path.abspath(path))
+    while True:
+        existing = _find_existing_path(cur, cache)
+        if existing is not None:
+            return None if os.path.isdir(existing) else existing
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def _preflight_collisions(plan):
+    dir_cache = {}
+    conflicts = []
+    seen_dest_dirs = set()
+    planned_pdfs = {}
+    planned_dests = {}
+
+    for file_path, pdf_path, dest_dir, dest_path, _ in plan:
+        dest_dir_key = _path_key(dest_dir)
+        if dest_dir_key not in seen_dest_dirs:
+            seen_dest_dirs.add(dest_dir_key)
+            blocking_path = _existing_non_dir_ancestor(dest_dir, dir_cache)
+            if blocking_path is not None:
+                conflicts.append(
+                    f"Archive destination path is not a directory: {blocking_path}"
+                )
+
+        pdf_key = _path_key(pdf_path)
+        if pdf_key in planned_pdfs:
+            conflicts.append(
+                f"PDF output collision for {pdf_path}: {planned_pdfs[pdf_key]} and {file_path}"
+            )
+        else:
+            planned_pdfs[pdf_key] = file_path
+            existing_pdf = _find_existing_path(pdf_path, dir_cache)
+            if existing_pdf is not None:
+                conflicts.append(
+                    f"PDF output already exists for {file_path}: {existing_pdf}"
+                )
+
+        dest_key = _path_key(dest_path)
+        if dest_key in planned_dests:
+            conflicts.append(
+                f"Archive destination collision for {dest_path}: {planned_dests[dest_key]} and {file_path}"
+            )
+        else:
+            planned_dests[dest_key] = file_path
+            existing_dest = _find_existing_path(dest_path, dir_cache)
+            if existing_dest is not None:
+                conflicts.append(
+                    f"Archive destination already exists for {file_path}: {existing_dest}"
+                )
+
+    if conflicts:
+        raise RuntimeError(
+            "Cannot convert files due to output or archive collisions:\n"
+            + "\n".join(f"- {conflict}" for conflict in conflicts)
+        )
+
+
 def process_files(file_list, ppt_dir, doc_dir):
     ensure_pdf_conversion_supported()
-    file_list = list(file_list)
-    extensions = {os.path.splitext(path)[1].lower() for path in file_list}
+    plan = _build_plan(file_list, ppt_dir, doc_dir)
+    extensions = {item[4] for item in plan}
     # No conversions or moves until all required packages are available.
     if extensions & {".doc", ".ppt", ".pptx"}:
         _load_com_dependencies()
     if ".docx" in extensions:
         _load_docx_converter()
+    _preflight_collisions(plan)
     # Keep Office on the same COM-initialized thread as its imports.
-    for file_path in file_list:
-        stem, extension = os.path.splitext(file_path)
-        extension = extension.lower()
-        if extension in {".ppt", ".pptx", ".doc", ".docx"}:
-            is_slide = extension in {".ppt", ".pptx"}
-            dest = ppt_dir if is_slide else doc_dir
-            if not convert_and_move(file_path, stem + ".pdf", dest, extension):
-                raise RuntimeError(f"Conversion or move failed for {file_path}")
+    for file_path, pdf_path, dest_dir, _, extension in plan:
+        if not convert_and_move(file_path, pdf_path, dest_dir, extension):
+            raise RuntimeError(f"Conversion or move failed for {file_path}")
 
 
 def convert_and_move(file_path, pdf_path, new_directory, extension):
@@ -150,8 +314,16 @@ def convert_and_move(file_path, pdf_path, new_directory, extension):
 
 def convert_directory(directory, ppt_dir=None, doc_dir=None):
     ensure_pdf_conversion_supported()
-    files = [os.path.join(root, name) for root, _, names in os.walk(directory) for name in names]
-    process_files(files, ppt_dir or os.path.join(directory, "PPT"), doc_dir or os.path.join(directory, "DOC"))
+    ppt_dir = ppt_dir or os.path.join(directory, "PPT")
+    doc_dir = doc_dir or os.path.join(directory, "DOC")
+    excluded = {_path_key(ppt_dir), _path_key(doc_dir)}
+    files = []
+    for root, dirs, names in os.walk(directory):
+        dirs[:] = sorted(
+            d for d in dirs if _path_key(os.path.join(root, d)) not in excluded
+        )
+        files.extend(os.path.join(root, name) for name in sorted(names))
+    process_files(files, ppt_dir, doc_dir)
 
 
 def main():
