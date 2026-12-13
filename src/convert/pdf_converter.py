@@ -159,6 +159,8 @@ def _check_targets(plan):
             planned[key] = source
     for archive in {entry[2] for entry in plan}:
         for directory in (archive, *archive.parents):
+            if str(directory.absolute()).casefold() in planned:
+                raise RuntimeError(f"Archive directory collides with planned file: {directory}")
             if os.path.lexists(directory):
                 if not directory.is_dir():
                     raise RuntimeError(f"Archive path is not a directory: {directory}")
@@ -199,15 +201,21 @@ def convert_and_move(file_path, pdf_path, new_directory, extension):
             _move_without_overwrite(staged, pdf_path)
     except OSError as exc:
         raise RuntimeError(f"Cannot publish {pdf_path}: {exc}") from exc
-    return move_file(file_path, new_directory)
+    if not move_file(file_path, new_directory):
+        raise RuntimeError(f"PDF saved to {pdf_path}. Original retained at {file_path}. "
+                           "Check the archive destination and move the original manually.")
+    return True
 
 
 def convert_directory(directory, ppt_dir=None, doc_dir=None):
     ensure_pdf_conversion_supported()
     ppt_dir = Path(ppt_dir or Path(directory) / "PPT").resolve()
     doc_dir = Path(doc_dir or Path(directory) / "DOC").resolve()
+    def traversal_error(exc):
+        raise RuntimeError(f"Cannot read input directory: {exc}") from exc
+
     files = []
-    for root, dirs, names in Path(directory).walk():
+    for root, dirs, names in Path(directory).walk(on_error=traversal_error):
         dirs[:] = [d for d in dirs if (root / d).resolve() not in {ppt_dir, doc_dir}]
         files.extend(root / name for name in names)
     process_files(files, ppt_dir, doc_dir)

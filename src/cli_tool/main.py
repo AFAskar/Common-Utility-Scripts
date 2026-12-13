@@ -166,16 +166,18 @@ def extract_pdf_links(
         None, help="Optional Output text file path"
     ),
 ):
-    links = pdf_link_extractor.extract_links_from_pdf(pdf_path)
-    if output_path:
-        with open(output_path, "w") as f:
+    try:
+        if output_path:
+            count = pdf_link_extractor.extract_to_file(pdf_path, output_path)
+            print(f"Successfully extracted {count} links to {output_path}")
+        else:
+            links = pdf_link_extractor.extract_links_from_pdf(pdf_path)
             for link in links:
-                f.write(link + "\n")
-        print(f"Successfully extracted {len(links)} links to {output_path}")
-    else:
-        for link in links:
-            print(link)
-        print(f"Successfully extracted {len(links)} links")
+                print(link)
+            print(f"Successfully extracted {len(links)} links")
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()

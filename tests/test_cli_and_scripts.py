@@ -212,6 +212,40 @@ class PdfConverterCollisionTests(unittest.TestCase):
                 for name in ("ok.docx", *pair):
                     self.assertEqual((root / name).read_text(), name)
 
+    def test_invalid_roots_and_archive_parents_fail_before_conversion(self):
+        source = self.root / "a.docx"
+        source.touch()
+        with mock.patch.object(pdf_converter, "convert_and_move") as convert:
+            for invalid in (source, self.root / "missing"):
+                result = CliRunner().invoke(cli_main.app, ["convert-pdfs", str(invalid)])
+                self.assertEqual(result.exit_code, 1)
+                with (
+                    mock.patch.object(sys, "argv", ["pdf_converter.py", str(invalid)]),
+                    self.assertRaisesRegex(SystemExit, "Cannot read input"),
+                ):
+                    pdf_converter.main()
+            with self.assertRaisesRegex(RuntimeError, "collides"):
+                pdf_converter.convert_directory(self.root, doc_dir=self.root / "a.pdf/archive")
+            convert.assert_not_called()
+
+    def test_late_archive_conflict_preserves_both_originals_and_reports_pdf(self):
+        src = self.root / "a.docx"
+        src.write_text("new")
+        archive = self.root / "DOC/a.docx"
+
+        def concurrent_write(source, staged):
+            archive.parent.mkdir()
+            archive.write_text("old")
+            return Path(staged).write_text("pdf")
+
+        with (
+            mock.patch.object(pdf_converter, "convert_docx_to_pdf", side_effect=concurrent_write),
+            self.assertRaisesRegex(RuntimeError, "PDF saved.*Original retained"),
+        ):
+            pdf_converter.convert_directory(self.root)
+        self.assertEqual((src.read_text(), archive.read_text(), src.with_suffix(".pdf").read_text()),
+                         ("new", "old", "pdf"))
+
     def test_reruns_skip_archives(self):
         def write_pdf(src, dst):
             return Path(dst).write_text("pdf")
@@ -271,6 +305,27 @@ class PdfConverterCollisionTests(unittest.TestCase):
 class OverlappingCommandConsistencyTests(unittest.TestCase):
     def setUp(self):
         self.runner = CliRunner()
+
+    def test_pdf_link_output_cannot_replace_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "input.pdf"
+            alias = Path(tmp) / "output.txt"
+            with cli_main.pdf_link_extractor.fitz.open() as doc:
+                doc.new_page()
+                doc.save(str(src))
+            before = src.read_bytes()
+            alias.hardlink_to(src)
+            for target in (src, alias):
+                result = self.runner.invoke(cli_main.app, ["extract-pdf-links", str(src), str(target)])
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("different files", result.output)
+                proc = subprocess.run(
+                    [sys.executable, str(SRC_DIR / "extract/pdf_link_extractor.py"),
+                     "-i", str(src), "-o", str(target)], capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("different files", proc.stderr)
+                self.assertEqual(src.read_bytes(), before)
 
     def test_sort_by_extension_uses_runtime_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:

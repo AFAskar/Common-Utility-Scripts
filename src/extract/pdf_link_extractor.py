@@ -3,6 +3,7 @@ try:
 except ImportError:
     import fitz  # PyMuPDF
 import argparse
+from pathlib import Path
 
 def extract_links_from_pdf(pdf_path):
     # Open the PDF file
@@ -19,6 +20,17 @@ def extract_links_from_pdf(pdf_path):
                     links.append(link['uri'])
 
     return links
+
+
+def extract_to_file(pdf_path, output):
+    destination = Path(output)
+    if destination.exists() and destination.samefile(pdf_path):
+        raise ValueError("Input and output must be different files.")
+    links = extract_links_from_pdf(pdf_path)
+    destination.write_text("".join(f"{link}\n" for link in links), encoding="utf-8")
+    return len(links)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Extract links from a PDF file.")
     parser.add_argument('-i', '--input', required=True, help="Input PDF file path")
@@ -26,15 +38,11 @@ def main():
 
     args = parser.parse_args()
 
-    pdf_path = args.input
-    output_path = args.output
+    try:
+        extract_to_file(args.input, args.output)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
 
-    links = extract_links_from_pdf(pdf_path)
-
-    # Write the extracted links to the output file
-    with open(output_path, 'w') as f:
-        for link in links:
-            f.write(link + '\n')
 
 if __name__ == "__main__":
     main()
