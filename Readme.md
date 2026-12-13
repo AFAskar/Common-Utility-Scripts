@@ -5,7 +5,7 @@ Each script performs a specific task such as deleting duplicates, sorting files 
 
 ## Installation
 
-> Warning: This project is Windows-only. It depends on Windows-specific packages such as `pywin32`, and installation on Linux/macOS will fail.
+> Note: Office-to-PDF conversion (`convert-pdfs` / `pdf_converter.py`) is Windows-only and requires Microsoft Office along with Windows-specific packages (`pywin32`, `comtypes`, `docx2pdf`). Other commands install without these Office packages.
 
 This project uses `uv` for dependency management. To use the CLI tool, you should install it using `uv`:
 
